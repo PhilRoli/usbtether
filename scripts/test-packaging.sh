@@ -157,6 +157,9 @@ for f in usbtetherd install-daemon.sh; do
 done
 check "Resources/com.philipp.usbtether.plist" test -f "$APP/Contents/Resources/com.philipp.usbtether.plist"
 check "Resources/AppIcon.icns" test -f "$APP/Contents/Resources/AppIcon.icns"
+for f in LICENSE-MIT LICENSE-APACHE; do
+    check "Resources/$f" cmp -s "$f" "$APP/Contents/Resources/$f"
+done
 # install-daemon.sh refuses a group/world-writable bundle: catch a loose umask here, not at brew install.
 check "Resources dir not group/world-writable" not_loose "$APP/Contents/Resources"
 check "no group/world-writable file in Resources" no_loose_files "$APP/Contents/Resources"

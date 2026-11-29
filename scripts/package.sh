@@ -55,6 +55,8 @@ cp "$APP_BIN" "$APP/Contents/MacOS/UsbTether"
 cp "$DAEMON_BIN" "$RES/usbtetherd"
 cp packaging/install-daemon.sh \
    packaging/com.philipp.usbtether.plist packaging/AppIcon.icns "$RES/"
+# Both licenses require their notices to travel with every copy, binaries included.
+cp LICENSE-MIT LICENSE-APACHE "$RES/"
 chmod 755 "$APP/Contents/MacOS/UsbTether" "$RES/usbtetherd" "$RES/install-daemon.sh"
 sed -e "s/\$(VERSION)/$VERSION/g" -e "s/\$(BUILD_VERSION)/$BUILD_VERSION/g" \
     packaging/Info.plist > "$APP/Contents/Info.plist"
