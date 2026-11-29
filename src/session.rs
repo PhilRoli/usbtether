@@ -137,8 +137,18 @@ pub fn run(info: DeviceInfo, quit: &AtomicBool, revoke: &AtomicBool, test: bool)
     let lease = dhcp(&mut ep_in, &mut ep_out, max_packet, &mac, xid, quit)?
         .validate()
         .map_err(io::Error::other)?;
+
+    // Fail closed: if we cannot list local addresses, we cannot vet the lease.
+    let local = sysnet::local_ipv4_addrs()
+        .map_err(|e| io::Error::other(format!("cannot list local addresses: {e}")))?;
+    let gateways =
+        sysnet::gateways().map_err(|e| io::Error::other(format!("cannot list routes: {e}")))?;
+    if revoke.load(Relaxed) {
+        return Err(io::Error::other("approval revoked"));
+    }
+    let lease = sysnet::vet_lease(lease, &local, &gateways).map_err(io::Error::other)?;
     log!(
-        "address {} from phone {} (DNS {}, lease {}s)",
+        "address {} from phone {} (DNS {}, lease {})",
         lease.ip,
         lease.router,
         lease
@@ -147,21 +157,8 @@ pub fn run(info: DeviceInfo, quit: &AtomicBool, revoke: &AtomicBool, test: bool)
             .map(|d| d.to_string())
             .collect::<Vec<_>>()
             .join(", "),
-        lease.lease_secs
+        fmt_lease(lease.lease_secs)
     );
-
-    // Fail closed: if we cannot list local addresses, we cannot vet the lease.
-    let local = sysnet::local_ipv4_addrs()
-        .map_err(|e| io::Error::other(format!("cannot list local addresses: {e}")))?;
-    if revoke.load(Relaxed) {
-        return Err(io::Error::other("approval revoked"));
-    }
-    if sysnet::lease_collides(&lease, &local) {
-        return Err(io::Error::other(format!(
-            "phone's lease ({} via {}) collides with an address already on this Mac; refusing it",
-            lease.ip, lease.router
-        )));
-    }
 
     let tun = Arc::new(Utun::open()?);
     let mtu = (params.max_frame as usize).clamp(576, MTU_MAX) as u32;
@@ -211,8 +208,7 @@ pub fn run(info: DeviceInfo, quit: &AtomicBool, revoke: &AtomicBool, test: bool)
 
     let _stop_on_unwind = StopOnUnwind(shared.clone());
     let started = Instant::now();
-    let half_lease = |secs: u32| Duration::from_secs((secs / 2).max(30) as u64);
-    let mut renew_at = started + half_lease(lease.lease_secs);
+    let mut renewal = Renewal::new(started, lease.lease_secs);
     let mut acks_seen = 0;
     while !quit.load(Relaxed)
         && !revoke.load(Relaxed)
@@ -222,16 +218,26 @@ pub fn run(info: DeviceInfo, quit: &AtomicBool, revoke: &AtomicBool, test: bool)
     {
         thread::sleep(Duration::from_millis(250));
         let now = Instant::now();
-        // Renew at half the lease; until the phone ACKs, retry every minute.
         let acks = shared.acks.load(Relaxed);
         if acks != acks_seen {
             acks_seen = acks;
-            renew_at = now + half_lease(shared.lease_secs.load(Relaxed));
-        } else if now >= renew_at {
-            let xid = random_u32();
-            shared.xid.store(xid, Relaxed);
-            let _ = frames_tx.try_send(packet::dhcp_renew(&mac, xid, lease.ip));
-            renew_at = now + Duration::from_secs(60);
+            let secs = shared.lease_secs.load(Relaxed);
+            log!("lease renewed ({})", fmt_lease(secs));
+            renewal.acked(now, secs);
+        }
+        match renewal.step(now) {
+            Step::Wait => {}
+            Step::Renew => {
+                let xid = random_u32();
+                shared.xid.store(xid, Relaxed);
+                let _ = frames_tx.try_send(packet::dhcp_renew(&mac, xid, lease.ip));
+            }
+            Step::Expired => {
+                log!(
+                    "the phone never confirmed a lease renewal and the lease has run out; reconnecting"
+                );
+                shared.dead.store(true, Relaxed);
+            }
         }
     }
 
@@ -251,6 +257,96 @@ pub fn run(info: DeviceInfo, quit: &AtomicBool, revoke: &AtomicBool, test: bool)
         shared.tx_bytes.load(Relaxed) / 1_000_000
     );
     Ok(())
+}
+
+/// DHCP's "infinite" lease time.
+const INFINITE_LEASE: u32 = u32::MAX;
+/// A lease shorter than this is treated as this long before it counts as
+/// expired, so a bogus 0 s lease cannot end the session at once.
+const LEASE_FLOOR: Duration = Duration::from_secs(180);
+const RENEW_FLOOR: Duration = Duration::from_secs(30);
+const RENEW_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    /// Send a renewal request now.
+    Renew,
+    /// No ACK arrived before the lease ran out: the address is no longer
+    /// ours, so the routes and DNS must go.
+    Expired,
+}
+
+/// DHCP lease timing: renew at half the lease, retry every minute until the
+/// phone ACKs, and expire the lease if it never does.
+struct Renewal {
+    renew_at: Option<Instant>,
+    expires: Option<Instant>,
+}
+
+impl Renewal {
+    fn new(now: Instant, secs: u32) -> Renewal {
+        let mut r = Renewal {
+            renew_at: None,
+            expires: None,
+        };
+        r.acked(now, secs);
+        r
+    }
+
+    /// The phone (re)confirmed the lease for `secs` from `now`.
+    fn acked(&mut self, now: Instant, secs: u32) {
+        if secs == INFINITE_LEASE {
+            (self.renew_at, self.expires) = (None, None);
+            return;
+        }
+        let lease = Duration::from_secs(secs.into());
+        self.renew_at = now.checked_add((lease / 2).max(RENEW_FLOOR));
+        self.expires = now.checked_add(lease.max(LEASE_FLOOR));
+    }
+
+    fn step(&mut self, now: Instant) -> Step {
+        if self.expires.is_some_and(|t| now >= t) {
+            return Step::Expired;
+        }
+        match self.renew_at {
+            Some(t) if now >= t => {
+                self.renew_at = now.checked_add(RENEW_RETRY);
+                Step::Renew
+            }
+            _ => Step::Wait,
+        }
+    }
+}
+
+fn fmt_lease(secs: u32) -> String {
+    if secs == INFINITE_LEASE {
+        "infinite".into()
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Consecutive stalls of the bulk IN endpoint, with no completed transfer or
+/// quiet spell in between, after which the link counts as dead. One real halt
+/// can fail every queued transfer as a stall, so this is well above RX_QUEUE.
+const MAX_STALLS_IN_A_ROW: u32 = 8 * RX_QUEUE as u32;
+
+#[derive(Default)]
+struct StallGuard {
+    in_a_row: u32,
+}
+
+impl StallGuard {
+    /// Record a stall; true once the endpoint has stalled too often in a row.
+    fn stalled(&mut self) -> bool {
+        self.in_a_row += 1;
+        self.in_a_row >= MAX_STALLS_IN_A_ROW
+    }
+
+    fn reset(&mut self) {
+        self.in_a_row = 0;
+    }
 }
 
 fn fmt_mac(m: &Mac) -> String {
@@ -343,17 +439,26 @@ fn rx_loop(
     lease: &Lease,
 ) {
     let _dead_on_exit = DeadOnExit(sh);
+    let mut stalls = StallGuard::default();
     while !sh.stop.load(Relaxed) {
         let Some(c) = ep.wait_next_complete(Duration::from_millis(500)) else {
+            stalls.reset();
             continue;
         };
         match c.status {
-            Ok(()) => {}
+            Ok(()) => stalls.reset(),
             Err(TransferError::Disconnected) => {
                 sh.dead.store(true, Relaxed);
                 return;
             }
             Err(TransferError::Stall) => {
+                if stalls.stalled() {
+                    log!(
+                        "phone keeps stalling its USB endpoint ({MAX_STALLS_IN_A_ROW} times in a row); reconnecting"
+                    );
+                    sh.dead.store(true, Relaxed);
+                    return;
+                }
                 let _ = ep.clear_halt().wait();
             }
             Err(_) if sh.stop.load(Relaxed) => return,
@@ -552,5 +657,67 @@ fn tx_loop(
     }
     if out.ep.pending() > 0 {
         out.ep.cancel_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn renews_at_half_the_lease_and_retries_every_minute() {
+        let t0 = Instant::now();
+        let mut r = Renewal::new(t0, 3600);
+        assert_eq!(r.step(t0 + 1799 * S), Step::Wait);
+        assert_eq!(r.step(t0 + 1800 * S), Step::Renew);
+        assert_eq!(r.step(t0 + 1830 * S), Step::Wait);
+        assert_eq!(r.step(t0 + 1860 * S), Step::Renew);
+    }
+
+    #[test]
+    fn lease_expires_without_an_ack_and_an_ack_extends_it() {
+        let t0 = Instant::now();
+        let mut r = Renewal::new(t0, 3600);
+        assert_eq!(r.step(t0 + 3599 * S), Step::Renew);
+        assert_eq!(r.step(t0 + 3600 * S), Step::Expired);
+
+        // Each ACK restarts the clock with its own lease time.
+        let mut r = Renewal::new(t0, 3600);
+        r.acked(t0 + 1800 * S, 600);
+        assert_eq!(r.step(t0 + 2099 * S), Step::Wait);
+        assert_eq!(r.step(t0 + 2100 * S), Step::Renew);
+        assert_eq!(r.step(t0 + 2159 * S), Step::Wait);
+        assert_eq!(r.step(t0 + 2400 * S), Step::Expired);
+    }
+
+    #[test]
+    fn tiny_leases_are_floored_and_infinite_never_expires() {
+        let t0 = Instant::now();
+        let mut r = Renewal::new(t0, 0);
+        assert_eq!(r.step(t0 + 29 * S), Step::Wait);
+        assert_eq!(r.step(t0 + 30 * S), Step::Renew);
+        assert_eq!(r.step(t0 + 179 * S), Step::Renew);
+        assert_eq!(r.step(t0 + 180 * S), Step::Expired);
+
+        let mut r = Renewal::new(t0, INFINITE_LEASE);
+        assert_eq!(r.step(t0 + 10_000_000 * S), Step::Wait);
+        // The largest finite lease neither overflows nor expires early.
+        let mut r = Renewal::new(t0, INFINITE_LEASE - 1);
+        assert_eq!(r.step(t0 + 10_000_000 * S), Step::Wait);
+    }
+
+    #[test]
+    fn one_halt_failing_every_queued_transfer_is_not_a_dead_link() {
+        let mut g = StallGuard::default();
+        for _ in 0..RX_QUEUE {
+            assert!(!g.stalled());
+        }
+        g.reset();
+        for _ in 1..MAX_STALLS_IN_A_ROW {
+            assert!(!g.stalled());
+        }
+        assert!(g.stalled());
     }
 }

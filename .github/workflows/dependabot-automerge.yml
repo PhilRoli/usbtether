@@ -1,4 +1,4 @@
-# Branch protection must require the `ci` check so auto-merge waits for CI.
+# Branch protection on develop (Dependabot's target) must require the `ci` check so auto-merge waits for CI.
 # The repo setting "Allow auto-merge" must be enabled, or `gh pr merge --auto` fails.
 # Cargo 0.x minor bumps are reported as semver-minor by GitHub's metadata, so
 # they are auto-merged too; CI is their only safeguard.

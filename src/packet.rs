@@ -102,12 +102,11 @@ pub struct Lease {
     pub server_mac: Mac,
 }
 
+/// A plain host address: not 0.0.0.0/8, loopback, link-local, multicast or
+/// 240.0.0.0/4 (reserved, including the limited broadcast address).
 fn is_unicast(a: Ipv4Addr) -> bool {
-    !(a.is_unspecified()
-        || a.is_loopback()
-        || a.is_multicast()
-        || a.is_broadcast()
-        || a.is_link_local())
+    let first = a.octets()[0];
+    !(first == 0 || first >= 240 || a.is_loopback() || a.is_multicast() || a.is_link_local())
 }
 
 impl Lease {
@@ -125,6 +124,15 @@ impl Lease {
         let prefix = mask.leading_ones();
         if mask.count_ones() != prefix || !(8..=30).contains(&prefix) {
             return Err(format!("phone offered an unusable netmask {}", self.mask));
+        }
+        for a in [self.ip, self.router] {
+            let host = u32::from(a) & !mask;
+            if host == 0 || host == !mask {
+                return Err(format!(
+                    "phone offered {a}, the network or broadcast address of {}/{prefix}",
+                    self.ip
+                ));
+            }
         }
         if u32::from(self.ip) & mask != u32::from(self.router) & mask {
             return Err(format!(
@@ -376,9 +384,32 @@ mod tests {
         let mut bad = good.clone();
         bad.mask = Ipv4Addr::new(255, 0, 255, 0);
         assert!(bad.validate().is_err());
-        let mut bad = good;
+        let mut bad = good.clone();
         bad.ip = Ipv4Addr::BROADCAST;
         assert!(bad.validate().is_err());
+        // Network and directed-broadcast addresses of the /24, as ip or router.
+        for last in [0, 255] {
+            let mut bad = good.clone();
+            bad.router = Ipv4Addr::new(172, 31, 213, last);
+            assert!(bad.validate().is_err(), "router .{last}");
+            let mut bad = good.clone();
+            bad.ip = Ipv4Addr::new(172, 31, 213, last);
+            assert!(bad.validate().is_err(), "ip .{last}");
+        }
+        // Reserved ranges are never a usable address.
+        for a in [Ipv4Addr::new(0, 1, 2, 3), Ipv4Addr::new(240, 0, 0, 1)] {
+            let mut bad = good.clone();
+            bad.ip = a;
+            bad.router = Ipv4Addr::from(u32::from(a) + 1);
+            assert!(bad.validate().is_err(), "{a}");
+        }
+        // ... and are dropped from the DNS list.
+        let mut odd = good;
+        odd.dns = vec![Ipv4Addr::new(0, 1, 2, 3), Ipv4Addr::new(250, 1, 1, 1)];
+        assert_eq!(
+            odd.validate().unwrap().dns,
+            [Ipv4Addr::new(172, 31, 213, 75)]
+        );
     }
 
     #[test]
