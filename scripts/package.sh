@@ -22,7 +22,7 @@ export USBTETHER_VERSION="$VERSION"
 if [ "$UNIVERSAL" = "1" ]; then
     for t in aarch64-apple-darwin x86_64-apple-darwin; do
         if command -v rustup >/dev/null 2>&1; then
-            rustup target list --installed | grep -qx "$t" || rustup target add "$t"
+            grep -qx "$t" <<<"$(rustup target list --installed)" || rustup target add "$t"
         elif [ ! -d "$(rustc --print sysroot)/lib/rustlib/$t" ]; then
             echo "rust target $t is missing and rustup is not available" >&2
             exit 1
